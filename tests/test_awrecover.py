@@ -708,3 +708,24 @@ class TestStaleVerifySweep:
         assert not old.exists()
         assert fresh.exists()
         assert other.exists()
+
+
+class TestVersionTruth:
+    """Package metadata, module __version__, and CLI --version stay in sync."""
+
+    def test_module_version_matches_pyproject(self) -> None:
+        import re
+
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.M)
+        assert match is not None
+        assert awrecover.__version__ == match.group(1)
+
+    def test_cli_version_flag(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from awrecover.cli import main
+
+        with pytest.raises(SystemExit) as exc:
+            main(["--version"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out.strip()
+        assert out == f"awrecover {awrecover.__version__}"
