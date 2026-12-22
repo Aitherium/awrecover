@@ -16,7 +16,7 @@ Snapshot one directory, break it, restore it, diff it.
 
 ## Composes with
 
-- [awnix](https://aitherium.github.io/awnix/) — A Linux you can hand to an agent — immutable x86_64 & ARM64 (aarch64) base, capabilities included.
+- [awnix](https://aitherium.github.io/awnix/) — A Linux you can hand to an agent — immutable base, capabilities included.
 - [awshare](https://aitherium.github.io/awshare/) — Publish an artifact and fetch it back verified.
 - [AitherZero](https://aitherium.github.io/AitherZero/) — PowerShell 7+ automation framework — numbered, self-describing scripts.
 
