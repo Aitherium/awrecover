@@ -203,16 +203,25 @@ def seal_roundtrip(plaintext: bytes, passphrase: str) -> bytes:
     return blob
 
 
+def _check_label(label: str) -> str:
+    if (not label or "/" in label or "\\" in label or "\x00" in label
+            or label in (".", "..") or label.startswith(".")):
+        raise RemoteError(
+            f"refusing label {label!r}: it becomes a filename, so a separator, "
+            "NUL byte, or leading dot could escape the store"
+        )
+    return label
+
+
 def _git(args: List[str], cwd: Path, *, allow_fail: bool = False) -> str:
     proc = subprocess.run(
         ["git"] + args, cwd=str(cwd),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if proc.returncode != 0 and not allow_fail:
-        raise RemoteError(
-            f"git {' '.join(args)} failed ({proc.returncode}): "
-            f"{(proc.stderr or proc.stdout or '').strip()[:400]}"
-        )
+        safe_args = " ".join(_redact(str(a)) for a in args)
+        safe_err = _redact((proc.stderr or proc.stdout or "").strip()[:400])
+        raise RemoteError(f"git {safe_args} failed ({proc.returncode}): {safe_err}")
     return proc.stdout or ""
 
 
@@ -238,8 +247,10 @@ def _pack(store: Path, label: str) -> bytes:
     import io
     import json
     import tarfile
+
     from .store import load_index
 
+    _check_label(label)
     snaps = load_index(store)
     if label not in snaps:
         raise RemoteError(
@@ -268,34 +279,50 @@ def _unpack(plaintext: bytes, dest_store: Path, label: str) -> None:
     import io
     import json
     import tarfile
+
+    import awshare
+
     from .store import Snapshot, load_index, save_index
 
+    _check_label(label)
     dest_store.mkdir(parents=True, exist_ok=True)
+    snap_row_bytes: Optional[bytes] = None
     with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r:gz") as tf:
-        members = tf.getnames()
+        members = tf.getmembers()
+        names = [m.name for m in members]
         for required in (f"{label}{ARCHIVE_SUFFIX}", f"{label}{MANIFEST_SUFFIX}"):
-            if required not in members:
+            if required not in names:
                 raise RemoteError(
                     f"artifact is missing {required} -- it was written by an "
                     f"older push that did not carry the whole bundle"
                 )
-        for m in tf.getmembers():
+        for m in members:
+            if m.isdir():
+                continue
             # Containment: a member name is attacker-influenceable in the general
             # case, and this unpacks into a directory the caller named.
-            if m.name != os.path.basename(m.name) or m.name.startswith("."):
+            if (m.name != os.path.basename(m.name) or m.name.startswith(".")
+                    or "/" in m.name or "\\" in m.name or "\x00" in m.name):
                 raise RemoteError(f"refusing member with a path component: {m.name!r}")
             if not m.isfile():
+                raise RemoteError(
+                    f"refusing non-regular member {m.name!r} in remote snapshot"
+                )
+        for m in members:
+            if m.isdir():
                 continue
-            data = tf.extractfile(m).read()
+            src_f = tf.extractfile(m)
+            if src_f is None:
+                raise RemoteError(f"cannot read member {m.name!r}")
+            data = src_f.read()
             if m.name == SNAP_NAME:
-                snaps = load_index(dest_store)
-                snaps[label] = Snapshot(**json.loads(data.decode("utf-8")))
-                save_index(dest_store, snaps)
+                snap_row_bytes = data
                 continue
-            out = dest_store / m.name
-            tmp = out.with_name(out.name + ".part")
-            tmp.write_bytes(data)
-            os.replace(tmp, out)
+            awshare.atomic_write(dest_store / m.name, data)
+    if snap_row_bytes is not None:
+        snaps = load_index(dest_store)
+        snaps[label] = Snapshot(**json.loads(snap_row_bytes.decode("utf-8")))
+        save_index(dest_store, snaps)
 
 
 def _is_tree_label(store: Path, label: str) -> bool:
@@ -395,8 +422,12 @@ def _pull_tree(work: Path, label: str, dest_store: Path, passphrase: str) -> Non
         with tarfile.open(fileobj=io.BytesIO(decrypt(src.read_bytes(), passphrase)),
                           mode="r:gz") as tf:
             for m in tf.getmembers():
-                if not m.isfile():
+                if m.isdir():
                     continue
+                if not m.isfile():
+                    raise RemoteError(
+                        f"refusing non-regular member {m.name!r} in pack {pack_label!r}"
+                    )
                 name = m.name
                 if name.startswith("objects/"):
                     d = name[len("objects/"):]
@@ -405,16 +436,24 @@ def _pull_tree(work: Path, label: str, dest_store: Path, passphrase: str) -> Non
                     target = objs.path(d)  # validates the digest shape
                     if target.is_file():
                         continue
-                    data = tf.extractfile(m).read()
+                    src_f = tf.extractfile(m)
+                    if src_f is None:
+                        raise RemoteError(
+                            f"cannot read object {d[:16]}... from pack {pack_label!r}"
+                        )
+                    data = src_f.read()
                     if awshare.digest_bytes(data) != d:
                         raise RemoteError(f"object {d[:16]}... in pack {pack_label!r} is corrupt")
                     awshare.atomic_write(target, data)
                 elif name == SNAP_NAME:
-                    row = tf.extractfile(m).read()
+                    src_f = tf.extractfile(m)
+                    row = src_f.read() if src_f is not None else None
                 elif name == f"{pack_label}{TREE_SEAL_SUFFIX}":
-                    seal = tf.extractfile(m).read()
+                    src_f = tf.extractfile(m)
+                    seal = src_f.read() if src_f is not None else None
                 elif name.endswith(awshare.TREE_MANIFEST_SUFFIX) and "/" not in name:
-                    manifest_bytes = tf.extractfile(m).read()
+                    src_f = tf.extractfile(m)
+                    manifest_bytes = src_f.read() if src_f is not None else None
         return manifest_bytes, row, seal
 
     manifest_bytes, row, seal = unpack(label, None)
@@ -444,6 +483,7 @@ def push(store: Path, label: str, remote: str, passphrase: str,
 
     An incremental (tree) snapshot pushes only the objects the remote does not
     already hold; a pull fetches exactly the packs its files live in."""
+    _check_label(label)
     store = Path(store)
     if _is_tree_label(store, label):
         return _push_tree(store, label, remote, passphrase, message)
@@ -493,6 +533,7 @@ def push(store: Path, label: str, remote: str, passphrase: str,
 
 def pull(remote: str, label: str, dest_store: Path, passphrase: str) -> Path:
     """Fetch and decrypt `label` from `remote` into `dest_store`. Returns the archive."""
+    _check_label(label)
     dest_store = Path(dest_store)
     dest_store.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
