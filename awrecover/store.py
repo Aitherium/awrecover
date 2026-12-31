@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -310,6 +311,7 @@ def snapshot(root: Path, store: Path, label: str, *, seal: bool = False,
         if seal:
             files = {rel: str(ent["sha256"]) for rel, ent in tm["files"].items()}
             if not files:
+                mpath.unlink(missing_ok=True)
                 raise RecoverError(f"{root} holds no files; refusing to seal nothing")
             sealed = awseal.sign_files(files, key_path=key_path, subject=root.name,
                                        meta={"label": label,
@@ -449,6 +451,7 @@ def restore(store: Path, label: str, dest: Path, *,
     staging = Path(tempfile.mkdtemp(dir=str(dest.parent),
                                     prefix=f".awrecover-{label}-"))
     replaced: Optional[Path] = None
+    moved_dest = False
     try:
         if tm is not None:
             r = dict(awshare.restore_tree(tm, store, staging, object_store=objs),
@@ -456,16 +459,31 @@ def restore(store: Path, label: str, dest: Path, *,
         else:
             r = awshare.fetch(manifest, staging, expect_key=expect_key)
         if dest.exists():
-            # Move the current tree ASIDE rather than deleting it. If the swap
-            # fails halfway the old state still exists under a name someone can
-            # find; deleting first makes the failure unrecoverable.
-            replaced = dest.parent / f".awrecover-replaced-{label}-{os.getpid()}"
+            # Move the current tree ASIDE rather than deleting it. A unique suffix
+            # avoids colliding with an earlier restore in the same process, and
+            # if the final swap fails we roll the previous tree back into place.
+            replaced = dest.parent / (
+                f".awrecover-replaced-{label}-{os.getpid()}-{secrets.token_hex(4)}"
+            )
             os.replace(dest, replaced)
+            moved_dest = True
         os.replace(staging, dest)
         staging = None  # type: ignore[assignment]
     except awshare.ShareError as exc:
+        if moved_dest and replaced is not None and replaced.exists() and not dest.exists():
+            try:
+                os.replace(replaced, dest)
+            except OSError:
+                pass
         raise RestoreFailedError(
             f"refusing to restore {label!r}: {exc}. Nothing was changed") from exc
+    except BaseException:
+        if moved_dest and replaced is not None and replaced.exists() and not dest.exists():
+            try:
+                os.replace(replaced, dest)
+            except OSError:
+                pass
+        raise
     finally:
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)

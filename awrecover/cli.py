@@ -236,9 +236,9 @@ def _passphrase() -> str:
 
 
 def _cmd_push(a) -> int:
-    from .remote import push
+    from .remote import _redact, push
     snap = push(Path(a.store), a.label, a.remote, _passphrase(), message=a.message)
-    print(f"pushed {snap.label} ({snap.size} bytes, encrypted) -> {a.remote}")
+    print(f"pushed {snap.label} ({snap.size} bytes, encrypted) -> {_redact(a.remote)}")
     return 0
 
 
